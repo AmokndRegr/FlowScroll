@@ -1,10 +1,11 @@
 """UI 组件包专项测试。
 
 测试 FlowScroll.ui.components 包中各子模块的导入与基础逻辑。
-由于单元测试环境通常没有 QApplication，此处主要验证：
+此处验证：
 1. 模块导入路径正确
 2. 类定义存在且继承关系正确
 3. 纯逻辑方法（如 _parse_keywords 等）的行为
+4. 工作模式对话框录入鼠标侧键的行为
 """
 
 
@@ -112,3 +113,39 @@ class TestHotkeyEditMouseConstants:
         valid_values = {"mouse_x1", "mouse_x2", "mouse_middle"}
         for value in HotkeyEdit.MOUSE_HOTKEYS.values():
             assert value in valid_values, f"无效的鼠标快捷键标识: {value}"
+
+
+def test_work_mode_captures_side_buttons_in_hotkey_fields(monkeypatch):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QLineEdit
+
+    from FlowScroll.ui.dialogs import work_mode
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    saved = {}
+    monkeypatch.setattr(work_mode, "set_config_attr", saved.__setitem__)
+
+    dialog = work_mode.WorkModeDialog()
+    dialog.show()
+    app.processEvents()
+    try:
+        for edit in (dialog.activation_hotkey_edit_click, dialog.activation_hotkey_edit_hold):
+            editor = edit.findChild(QLineEdit)
+            position = editor.mapTo(dialog, editor.rect().center())
+            QTest.mouseClick(dialog.windowHandle(), Qt.BackButton, Qt.NoModifier, position)
+            assert edit.hotkey_text() == "mouse_x1"
+            assert editor.text() == "Mouse X1"
+
+            QTest.mousePress(dialog.windowHandle(), Qt.ForwardButton, Qt.NoModifier, position)
+            assert edit.hotkey_text() == "mouse_x2"
+            assert editor.text() == "Mouse X2"
+            QTest.mouseRelease(dialog.windowHandle(), Qt.ForwardButton, Qt.NoModifier, position)
+            assert edit.hotkey_text() == "mouse_x2"
+
+        dialog.save_and_close()
+        assert saved["activation_hotkey_click"] == "mouse_x2"
+        assert saved["activation_hotkey_hold"] == "mouse_x2"
+    finally:
+        dialog.close()
