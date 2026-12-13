@@ -115,6 +115,8 @@ class TestGlobalConfig:
         assert c.activation_mode == 0
         assert c.activation_compat_mode is False
         assert c.activation_delay_ms == 0
+        assert c.suppress_hold_input is False
+        assert c.hold_input_timeout_ms == 200
         assert c.ui_language == "auto"
 
     def test_to_dict_roundtrip(self):
@@ -126,6 +128,8 @@ class TestGlobalConfig:
         c.reverse_y = True
         c.activation_compat_mode = True
         c.activation_delay_ms = 180
+        c.suppress_hold_input = True
+        c.hold_input_timeout_ms = 350
         c.ui_language = "en-US"
 
         d = c.to_dict()
@@ -137,6 +141,8 @@ class TestGlobalConfig:
         assert c2.reverse_y is True
         assert c2.activation_compat_mode is True
         assert c2.activation_delay_ms == 180
+        assert c2.suppress_hold_input is True
+        assert c2.hold_input_timeout_ms == 350
         assert c2.ui_language == "en-US"
 
     def test_to_dict_excludes_webdav_settings(self):

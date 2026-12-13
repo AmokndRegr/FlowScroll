@@ -26,6 +26,7 @@ SCROLL_HISTORY_WINDOW = 0.1
 # 在单击启用模式下，用于抑制快速重复中键点击
 # 或某些系统连续发出近邻事件导致的重复触发。
 DOUBLE_CLICK_THRESHOLD = 0.15
+WINDOWS_INPUT_REPLAY_PREFIX = 0x46530000
 
 # 前台窗口监控。
 # 启动时略微延迟，给界面和钩子初始化留出稳定时间，

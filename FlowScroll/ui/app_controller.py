@@ -78,8 +78,10 @@ class ApplicationController:
         """将当前预设和配置持久化到磁盘。"""
         return self.preset_manager.save_to_file(target_path)
 
-    def _stop_existing_threads(self) -> None:
+    def stop_threads(self) -> None:
         """停止并等待已有的后台线程退出。"""
+        if self.input_listener is not None:
+            self.input_listener.stop()
         if self.scroller is not None:
             self.scroller.request_stop()
             self.scroller.join(timeout=1.0)
@@ -91,7 +93,7 @@ class ApplicationController:
         """启动所有后台线程（窗口监控、滚动引擎、输入监听）。"""
         if getattr(self, "scroller", None) is not None or getattr(self, "input_listener", None) is not None:
             logger.warning("start_threads called while threads are already running, stopping old threads first")
-            self._stop_existing_threads()
+            self.stop_threads()
 
         self.window_monitor = None
         self.scroller = None

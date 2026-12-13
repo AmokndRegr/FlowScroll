@@ -131,6 +131,214 @@ class _SuppressingMouseListener:
         self.suppressed += 1
 
 
+@pytest.fixture
+def windows_hold(monkeypatch):
+    from unittest.mock import Mock
+
+    from FlowScroll.core.config import cfg, runtime
+
+    module, _ = _import_listeners_with_fake_pynput(monkeypatch)
+    monkeypatch.setattr(module, "Timer", Mock())
+    monkeypatch.setattr(module.time, "monotonic", Mock(return_value=10.0))
+    monkeypatch.setattr(cfg, "activation_mode", 1)
+    monkeypatch.setattr(cfg, "activation_hotkey_hold", "mouse_x1")
+    monkeypatch.setattr(cfg, "suppress_hold_input", True)
+    monkeypatch.setattr(cfg, "hold_input_timeout_ms", 200)
+    monkeypatch.setattr(cfg, "activation_compat_mode", True)
+    monkeypatch.setattr(cfg, "activation_delay_ms", 500)
+    monkeypatch.setattr(cfg, "enable_horizontal", False)
+    monkeypatch.setattr(cfg, "dead_zone", 10.0)
+    monkeypatch.setattr(runtime, "active", False)
+    monkeypatch.setattr(runtime, "virtual_mouse_offset", None)
+    monkeypatch.setattr(runtime, "origin_pos", (0, 0))
+    listener = module.GlobalInputListener(_DummyBridge(), lambda: True)
+    listener.mouse_listener = _SuppressingMouseListener()
+    listener._windows_mouse = Mock()
+    event = types.SimpleNamespace(mouseData=1 << 16, time=100, flags=0)
+    return module, listener, event
+
+
+def test_suppressed_hold_crosses_dead_zone_and_releases_cursor(windows_hold):
+    from FlowScroll.core.config import runtime
+
+    _, listener, event = windows_hold
+    assert listener.win32_event_filter(0x020B, event) is False
+    listener._on_raw_mouse_motion(0, 10, 101)
+    assert not runtime.active
+    listener._on_raw_mouse_motion(0, 1, 102)
+    assert runtime.active
+    assert runtime.virtual_mouse_offset == (0, 11)
+    listener._windows_mouse.lock_cursor.assert_called_once()
+    listener._on_raw_mouse_motion(0, -11, 103)
+    assert runtime.virtual_mouse_offset == (0, 0)
+
+    assert listener.win32_event_filter(0x020C, event) is False
+    assert listener.mouse_listener.suppressed == 2
+    assert not runtime.active
+    assert runtime.virtual_mouse_offset is None
+    listener._windows_mouse.unlock_cursor.assert_called_once()
+    listener._windows_mouse.replay.assert_not_called()
+
+
+def test_suppressed_hold_short_tap_replays_complete_click(windows_hold):
+    from FlowScroll.core.config import runtime
+
+    _, listener, event = windows_hold
+    listener.win32_event_filter(0x020B, event)
+    hold = listener._suppressed_hold
+    listener.win32_event_filter(0x020C, event)
+    listener._timeout_hold(hold)
+
+    assert not runtime.active
+    listener._windows_mouse.replay.assert_called_once_with(1, hold.replay_tag, True, False)
+
+
+@pytest.mark.parametrize("mode, suppress", [(0, True), (1, False)])
+def test_mouse_suppression_only_applies_when_enabled_in_hold_mode(windows_hold, monkeypatch, mode, suppress):
+    from FlowScroll.core.config import cfg
+
+    _, listener, event = windows_hold
+    monkeypatch.setattr(cfg, "activation_mode", mode)
+    monkeypatch.setattr(cfg, "activation_hotkey_click", "mouse_x1")
+    monkeypatch.setattr(cfg, "suppress_hold_input", suppress)
+
+    assert listener.win32_event_filter(0x020B, event) is True
+    assert listener.win32_event_filter(0x020C, event) is True
+    assert listener.mouse_listener.suppressed == 0
+    listener._windows_mouse.replay.assert_not_called()
+
+
+@pytest.mark.parametrize("down_already_delivered", [False, True])
+def test_suppressed_hold_timeout_preserves_button_order(windows_hold, down_already_delivered):
+    from unittest.mock import call
+
+    from FlowScroll.core.config import runtime
+
+    module, listener, event = windows_hold
+    listener.win32_event_filter(0x020B, event)
+    hold = listener._suppressed_hold
+    module.time.monotonic.return_value = 10.3
+    listener._on_raw_mouse_motion(0, 50, 400)
+    listener._timeout_hold(hold)
+    listener._on_raw_mouse_motion(0, 50, 401)
+    if down_already_delivered:
+        injected = types.SimpleNamespace(mouseData=1 << 16, dwExtraInfo=hold.replay_tag)
+        assert listener.win32_event_filter(0x020B, injected) is False
+
+    assert listener.win32_event_filter(0x020C, event) is False
+
+    assert not runtime.active
+    if down_already_delivered:
+        assert listener.mouse_listener.suppressed == 1
+        listener._windows_mouse.replay.assert_called_once_with(1, hold.replay_tag, True)
+    else:
+        assert listener.mouse_listener.suppressed == 2
+        assert listener._windows_mouse.replay.call_args_list == [
+            call(1, hold.replay_tag, True),
+            call(1, hold.replay_tag, False),
+        ]
+
+
+@pytest.fixture
+def windows_keyboard_hold(windows_hold, monkeypatch):
+    from unittest.mock import Mock
+
+    from FlowScroll.core.config import cfg
+
+    module, listener, _ = windows_hold
+    monkeypatch.setattr(cfg, "activation_hotkey_hold", "ctrl")
+    listener.key_manager = types.SimpleNamespace(
+        listener=Mock(),
+        win32_key_name=lambda _message, vk: {0xA2: "ctrl", 0x41: "a"}.get(vk),
+    )
+    ctrl = types.SimpleNamespace(vkCode=0xA2, scanCode=0x1D, flags=0, dwExtraInfo=0, time=100)
+    return module, listener, ctrl
+
+
+def test_suppressed_ctrl_uses_dead_zone_and_swallows_both_edges(windows_keyboard_hold):
+    from FlowScroll.core.config import runtime
+
+    _, listener, ctrl = windows_keyboard_hold
+    assert listener.win32_keyboard_event_filter(0x0100, ctrl) is False
+    listener._on_raw_mouse_motion(0, 10, 101)
+    assert not runtime.active
+    listener._on_raw_mouse_motion(0, 1, 102)
+    assert runtime.active
+    assert listener.activation_input_source == "keyboard"
+    assert runtime.virtual_mouse_offset == (0, 11)
+
+    assert listener.win32_keyboard_event_filter(0x0101, ctrl) is False
+    assert not runtime.active
+    assert listener.key_manager.listener.suppress_event.call_count == 2
+    listener._windows_mouse.unlock_cursor.assert_called_once()
+    listener._windows_mouse.replay.assert_not_called()
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_unconsumed_ctrl_replays_and_never_activates(windows_keyboard_hold, timed_out):
+    from unittest.mock import call
+
+    from FlowScroll.core.config import runtime
+
+    module, listener, ctrl = windows_keyboard_hold
+    listener.win32_keyboard_event_filter(0x0100, ctrl)
+    hold = listener._suppressed_hold
+    if timed_out:
+        module.time.monotonic.return_value = 11.1
+        listener._timeout_hold(hold)
+        listener._on_raw_mouse_motion(0, 80, 1101)
+    assert listener.win32_keyboard_event_filter(0x0101, ctrl) is False
+    assert not runtime.active
+    if timed_out:
+        assert listener._windows_mouse.replay.call_args_list == [
+            call(hold.trigger, hold.replay_tag, True),
+            call(hold.trigger, hold.replay_tag, False),
+        ]
+    else:
+        listener._windows_mouse.replay.assert_called_once_with(hold.trigger, hold.replay_tag, True, False)
+
+
+def test_waiting_ctrl_passes_other_shortcuts_in_native_order(windows_keyboard_hold):
+    from unittest.mock import call
+
+    from FlowScroll.core.config import runtime
+
+    _, listener, ctrl = windows_keyboard_hold
+    letter = types.SimpleNamespace(vkCode=0x41, scanCode=0x1E, flags=0, dwExtraInfo=0, time=101)
+    listener.win32_keyboard_event_filter(0x0100, ctrl)
+    hold = listener._suppressed_hold
+    assert listener.win32_keyboard_event_filter(0x0100, letter) is False
+    assert hold.timed_out
+    ctrl_replay = types.SimpleNamespace(**vars(ctrl))
+    ctrl_replay.dwExtraInfo = hold.replay_tag
+    assert listener.win32_keyboard_event_filter(0x0100, ctrl_replay) is False
+    assert listener.win32_keyboard_event_filter(0x0101, ctrl) is False
+    auxiliary_tag = listener._windows_mouse.replay.call_args_list[1].args[1]
+    assert listener._windows_mouse.replay.call_args_list == [
+        call(hold.trigger, hold.replay_tag, True),
+        call((0x41, 0x1E, False), auxiliary_tag, True),
+        call(hold.trigger, hold.replay_tag, False),
+    ]
+    listener._on_raw_mouse_motion(0, 80, 103)
+    assert not runtime.active
+
+
+def test_keyboard_chord_only_consumes_its_trigger_key(windows_keyboard_hold, monkeypatch):
+    from FlowScroll.core.config import cfg, runtime
+
+    _, listener, ctrl = windows_keyboard_hold
+    monkeypatch.setattr(cfg, "activation_hotkey_hold", "ctrl+a")
+    letter = types.SimpleNamespace(vkCode=0x41, scanCode=0x1E, flags=0, dwExtraInfo=0, time=101)
+    assert listener.win32_keyboard_event_filter(0x0100, ctrl) is True
+    assert listener.win32_keyboard_event_filter(0x0100, letter) is False
+    listener._on_raw_mouse_motion(0, 11, 102)
+    assert runtime.active
+    assert listener.win32_keyboard_event_filter(0x0101, ctrl) is True
+    assert not runtime.active
+    assert listener.win32_keyboard_event_filter(0x0101, letter) is False
+    listener._windows_mouse.replay.assert_not_called()
+
+
 def test_delayed_activation_uses_realtime_mouse_position(monkeypatch):
     listeners_module, FakeController = _import_listeners_with_fake_pynput(monkeypatch)
     from FlowScroll.core.config import STATE_LOCK, cfg, runtime

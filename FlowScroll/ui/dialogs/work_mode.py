@@ -18,11 +18,13 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QPushButton,
     QSlider,
+    QSpinBox,
 )
 from PySide6.QtCore import Qt
 
 from FlowScroll.core.config import cfg, set_config_attr
 from FlowScroll.i18n import tr
+from FlowScroll.platform import OS_NAME
 from FlowScroll.ui.components import HotkeyEdit
 from FlowScroll.ui.helpers import create_card, create_h_line
 from FlowScroll.ui.styles import (
@@ -135,6 +137,24 @@ class WorkModeDialog(QDialog):
 
         layout.addWidget(policy_card)
 
+        self.suppress_hold_input = QCheckBox(tr("dialog.work.suppress_hold_input"))
+        self.suppress_hold_input.setChecked(cfg.suppress_hold_input)
+        self.hold_input_timeout = QSpinBox()
+        self.hold_input_timeout.setRange(1, 60_000)
+        self.hold_input_timeout.setSuffix(" ms")
+        self.hold_input_timeout.setValue(cfg.hold_input_timeout_ms)
+        if OS_NAME == "Windows":
+            policy_layout.addWidget(self.suppress_hold_input)
+            timeout_row = QHBoxLayout()
+            self.hold_input_timeout_label = QLabel(tr("dialog.work.hold_input_timeout"))
+            self.hold_input_timeout_label.setBuddy(self.hold_input_timeout)
+            timeout_row.addWidget(self.hold_input_timeout_label, 1)
+            timeout_row.addWidget(self.hold_input_timeout)
+            policy_layout.addLayout(timeout_row)
+            self.radio_hold.toggled.connect(self._update_hold_input_controls)
+            self.suppress_hold_input.toggled.connect(self._update_hold_input_controls)
+            self._update_hold_input_controls()
+
         btn_layout = QHBoxLayout()
         btn_layout.addStretch()
         btn_save = QPushButton(tr("dialog.work.save"))
@@ -223,6 +243,13 @@ class WorkModeDialog(QDialog):
         self.delay_value_label.setEnabled(checked)
         self.compat_hint.setEnabled(checked)
 
+    def _update_hold_input_controls(self):
+        hold_mode = self.radio_hold.isChecked()
+        self.suppress_hold_input.setEnabled(hold_mode)
+        timeout_enabled = hold_mode and self.suppress_hold_input.isChecked()
+        self.hold_input_timeout_label.setEnabled(timeout_enabled)
+        self.hold_input_timeout.setEnabled(timeout_enabled)
+
     def save_and_close(self) -> None:
         """将激活模式、快捷键绑定及延迟设置写入配置并关闭对话框。"""
         set_config_attr("activation_mode", self.activation_group.checkedId())
@@ -230,4 +257,7 @@ class WorkModeDialog(QDialog):
         set_config_attr("activation_hotkey_hold", self.activation_hotkey_edit_hold.hotkey_text())
         set_config_attr("activation_compat_mode", self.chk_activation_compat_mode.isChecked())
         set_config_attr("activation_delay_ms", int(self.activation_delay_slider.value()))
+        if OS_NAME == "Windows":
+            set_config_attr("suppress_hold_input", self.suppress_hold_input.isChecked())
+            set_config_attr("hold_input_timeout_ms", self.hold_input_timeout.value())
         self.accept()
