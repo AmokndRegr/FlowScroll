@@ -145,6 +145,9 @@ class WorkModeDialog(QDialog):
         self.hold_input_timeout.setValue(cfg.hold_input_timeout_ms)
         if OS_NAME == "Windows":
             policy_layout.addWidget(self.suppress_hold_input)
+            self.hold_wheel_takeover = QCheckBox(tr("dialog.work.hold_wheel_takeover"))
+            self.hold_wheel_takeover.setChecked(cfg.hold_wheel_takeover)
+            policy_layout.addWidget(self.hold_wheel_takeover)
             timeout_row = QHBoxLayout()
             self.hold_input_timeout_label = QLabel(tr("dialog.work.hold_input_timeout"))
             self.hold_input_timeout_label.setBuddy(self.hold_input_timeout)
@@ -246,9 +249,10 @@ class WorkModeDialog(QDialog):
     def _update_hold_input_controls(self):
         hold_mode = self.radio_hold.isChecked()
         self.suppress_hold_input.setEnabled(hold_mode)
-        timeout_enabled = hold_mode and self.suppress_hold_input.isChecked()
-        self.hold_input_timeout_label.setEnabled(timeout_enabled)
-        self.hold_input_timeout.setEnabled(timeout_enabled)
+        suppression_enabled = hold_mode and self.suppress_hold_input.isChecked()
+        self.hold_wheel_takeover.setEnabled(suppression_enabled)
+        self.hold_input_timeout_label.setEnabled(suppression_enabled)
+        self.hold_input_timeout.setEnabled(suppression_enabled)
 
     def save_and_close(self) -> None:
         """将激活模式、快捷键绑定及延迟设置写入配置并关闭对话框。"""
@@ -259,5 +263,6 @@ class WorkModeDialog(QDialog):
         set_config_attr("activation_delay_ms", int(self.activation_delay_slider.value()))
         if OS_NAME == "Windows":
             set_config_attr("suppress_hold_input", self.suppress_hold_input.isChecked())
+            set_config_attr("hold_wheel_takeover", self.hold_wheel_takeover.isChecked())
             set_config_attr("hold_input_timeout_ms", self.hold_input_timeout.value())
         self.accept()

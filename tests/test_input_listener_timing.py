@@ -180,6 +180,67 @@ def test_suppressed_hold_crosses_dead_zone_and_releases_cursor(windows_hold):
     listener._windows_mouse.replay.assert_not_called()
 
 
+def _wheel_event(delta, *, tick=101, flags=0):
+    return types.SimpleNamespace(mouseData=(delta & 0xFFFF) << 16, time=tick, flags=flags)
+
+
+def test_wheel_takeover_starts_with_first_delta_and_lasts_until_release(windows_hold, monkeypatch):
+    from unittest.mock import call
+
+    from FlowScroll.core.config import cfg, runtime
+
+    module, listener, button = windows_hold
+    monkeypatch.setattr(cfg, "hold_wheel_takeover", True)
+    monkeypatch.setattr(cfg, "reverse_x", True)
+    listener.win32_event_filter(0x020B, button)
+    hold = listener._suppressed_hold
+
+    assert listener.win32_event_filter(0x020A, _wheel_event(30)) is False
+    hold.timer.cancel.assert_called_once()
+    module.time.monotonic.return_value = 11.0
+    listener._timeout_hold(hold)
+    listener._on_raw_mouse_motion(0, 80, 1100)
+    assert listener.win32_event_filter(0x020A, _wheel_event(-120, tick=1101)) is False
+    assert listener.win32_event_filter(0x020E, _wheel_event(120)) is True
+    assert listener.win32_event_filter(0x020A, _wheel_event(120, flags=1)) is True
+    assert listener.win32_event_filter(0x020C, button) is False
+    assert listener.win32_event_filter(0x020A, _wheel_event(120)) is True
+
+    assert listener.mouse_listener.suppressed == 4
+    assert listener._windows_mouse.send_horizontal_wheel.call_args_list == [
+        call(-30, hold.replay_tag),
+        call(120, hold.replay_tag),
+    ]
+    assert not runtime.active
+    listener._windows_mouse.lock_cursor.assert_not_called()
+    listener._windows_mouse.replay.assert_not_called()
+
+
+@pytest.mark.parametrize("first", ["motion", "timeout", "release", "disabled", "stale"])
+def test_wheel_passes_through_without_claiming_the_hold(windows_hold, monkeypatch, first):
+    from FlowScroll.core.config import cfg, runtime
+
+    module, listener, button = windows_hold
+    monkeypatch.setattr(cfg, "hold_wheel_takeover", first != "disabled")
+    listener.win32_event_filter(0x020B, button)
+    hold = listener._suppressed_hold
+    if first == "motion":
+        listener._on_raw_mouse_motion(0, 11, 101)
+        assert runtime.active
+    elif first == "timeout":
+        module.time.monotonic.return_value = hold.deadline
+    elif first == "release":
+        listener.win32_event_filter(0x020C, button)
+
+    wheel = _wheel_event(120, tick=99 if first == "stale" else 102)
+    assert listener.win32_event_filter(0x020A, wheel) is True
+    listener._windows_mouse.send_horizontal_wheel.assert_not_called()
+    if first == "timeout":
+        listener._windows_mouse.replay.assert_called_once_with(1, hold.replay_tag, True)
+    elif first == "release":
+        listener._windows_mouse.replay.assert_called_once_with(1, hold.replay_tag, True, False)
+
+
 def test_suppressed_hold_short_tap_replays_complete_click(windows_hold):
     from FlowScroll.core.config import runtime
 
@@ -336,6 +397,27 @@ def test_keyboard_chord_only_consumes_its_trigger_key(windows_keyboard_hold, mon
     assert listener.win32_keyboard_event_filter(0x0101, ctrl) is True
     assert not runtime.active
     assert listener.win32_keyboard_event_filter(0x0101, letter) is False
+    listener._windows_mouse.replay.assert_not_called()
+
+
+def test_wheel_takeover_ends_when_any_chord_key_is_released(windows_keyboard_hold, monkeypatch):
+    from FlowScroll.core.config import cfg
+
+    _, listener, ctrl = windows_keyboard_hold
+    monkeypatch.setattr(cfg, "activation_hotkey_hold", "ctrl+a")
+    monkeypatch.setattr(cfg, "hold_wheel_takeover", True)
+    letter = types.SimpleNamespace(vkCode=0x41, scanCode=0x1E, flags=0, dwExtraInfo=0, time=101)
+
+    assert listener.win32_keyboard_event_filter(0x0100, ctrl) is True
+    assert listener.win32_keyboard_event_filter(0x0100, letter) is False
+    hold = listener._suppressed_hold
+    assert listener.win32_event_filter(0x020A, _wheel_event(120, tick=102)) is False
+    assert listener.win32_keyboard_event_filter(0x0101, ctrl) is True
+    assert listener.win32_event_filter(0x020A, _wheel_event(120, tick=103)) is True
+    assert listener.win32_keyboard_event_filter(0x0100, ctrl) is True
+    assert listener.win32_event_filter(0x020A, _wheel_event(-120, tick=104)) is True
+    assert listener.win32_keyboard_event_filter(0x0101, letter) is False
+    listener._windows_mouse.send_horizontal_wheel.assert_called_once_with(-120, hold.replay_tag)
     listener._windows_mouse.replay.assert_not_called()
 
 

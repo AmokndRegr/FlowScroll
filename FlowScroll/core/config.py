@@ -257,6 +257,7 @@ _PRESET_DEFAULTS: dict[str, object] = {
     "activation_compat_mode": False,
     "activation_delay_ms": 0,
     "suppress_hold_input": False,
+    "hold_wheel_takeover": False,
     "hold_input_timeout_ms": 200,
     "filter_mode": 0,
     "filter_blacklist": [],
@@ -344,6 +345,7 @@ class GlobalConfig:
     activation_compat_mode: bool
     activation_delay_ms: int
     suppress_hold_input: bool
+    hold_wheel_takeover: bool
     hold_input_timeout_ms: int
     ui_language: str
     filter_mode: int  # 0=全局, 1=黑名单, 2=白名单
@@ -382,6 +384,7 @@ class GlobalConfig:
         self.activation_compat_mode = False
         self.activation_delay_ms = 0
         self.suppress_hold_input = False
+        self.hold_wheel_takeover = False
         self.hold_input_timeout_ms = 200
         self.ui_language = "auto"
         self.filter_mode = 0
@@ -425,6 +428,7 @@ class GlobalConfig:
             "activation_compat_mode": self.activation_compat_mode,
             "activation_delay_ms": self.activation_delay_ms,
             "suppress_hold_input": self.suppress_hold_input,
+            "hold_wheel_takeover": self.hold_wheel_takeover,
             "hold_input_timeout_ms": self.hold_input_timeout_ms,
             "ui_language": self.ui_language,
             "enable_inertia": self.enable_inertia,
@@ -533,6 +537,7 @@ class GlobalConfig:
             "activation_compat_mode": boolean("activation_compat_mode"),
             "activation_delay_ms": integer("activation_delay_ms", minimum=0, maximum=60_000),
             "suppress_hold_input": boolean("suppress_hold_input"),
+            "hold_wheel_takeover": boolean("hold_wheel_takeover"),
             "hold_input_timeout_ms": integer("hold_input_timeout_ms", minimum=1, maximum=60_000),
             "ui_language": ui_language,
             "enable_inertia": boolean("enable_inertia"),

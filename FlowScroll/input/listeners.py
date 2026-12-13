@@ -2,6 +2,7 @@ import math
 import platform
 import threading
 import time
+from ctypes import c_short
 from dataclasses import dataclass
 from importlib import import_module
 from threading import Timer
@@ -22,6 +23,10 @@ from FlowScroll.services.logging_service import logger
 from FlowScroll.constants import DOUBLE_CLICK_THRESHOLD, WINDOWS_INPUT_REPLAY_PREFIX
 
 
+WM_MOUSEWHEEL = 0x020A
+LLMHF_INJECTED = 0x01
+
+
 @dataclass
 class SuppressedHold:
     trigger: int | tuple[int, int, bool]
@@ -31,6 +36,7 @@ class SuppressedHold:
     keys: frozenset[str] = frozenset()
     offset: tuple[int, int] = (0, 0)
     consumed: bool = False
+    wheel_active: bool = False
     timed_out: bool = False
     replayed_down: bool = False
     timer: Timer | None = None
@@ -579,6 +585,7 @@ class GlobalInputListener:
                     return not hold.replayed_down
                 if hold.consumed:
                     if not pressed and name in hold.keys and name not in current_keys:
+                        hold.wheel_active = False
                         if self.activation_input_source == "keyboard":
                             self._set_active(False)
                     return None
@@ -637,9 +644,48 @@ class GlobalInputListener:
             self._start_suppressed_hold(native_button, data.time, timeout)
             return True
 
+    def _filter_wheel_hold(self, data):
+        if data.flags & LLMHF_INJECTED:
+            return False
+        delta = c_short(data.mouseData >> 16).value
+        if not delta:
+            return False
+
+        with self._activation_state_lock:
+            hold = self._suppressed_hold
+            if self._stopping or hold is None or hold.timed_out:
+                return False
+            if (data.time - hold.start_tick) & 0x80000000:
+                return False
+
+            with STATE_LOCK:
+                enabled = cfg.activation_mode == 1 and cfg.suppress_hold_input and cfg.hold_wheel_takeover
+            if not enabled:
+                return False
+
+            if hold.consumed:
+                if not hold.wheel_active:
+                    return False
+            else:
+                if time.monotonic() >= hold.deadline:
+                    self._timeout_hold(hold)
+                    return False
+                hold.consumed = True
+                hold.wheel_active = True
+                if hold.timer is not None:
+                    hold.timer.cancel()
+                if self.scroll_engine and self.scroll_engine._is_inertia_active():
+                    self.scroll_engine.interrupt_inertia()
+
+            self._windows_mouse.send_horizontal_wheel(-delta, hold.replay_tag)
+            return True
+
     def win32_event_filter(self, msg, _data):
         """Windows 低级鼠标钩子过滤器：拦截中键事件以实现自定义激活行为。"""
         if self._windows_mouse is not None:
+            if msg == WM_MOUSEWHEEL and self._filter_wheel_hold(_data):
+                self.mouse_listener.suppress_event()
+                return False
             native_button = None
             if msg in (0x0207, 0x0208):
                 native_button = 0

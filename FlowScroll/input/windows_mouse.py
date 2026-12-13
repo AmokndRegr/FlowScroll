@@ -12,6 +12,7 @@ WM_INPUT = 0x00FF
 RID_INPUT = 0x10000003
 RIDEV_INPUTSINK = 0x00000100
 RIDEV_REMOVE = 0x00000001
+MOUSEEVENTF_HWHEEL = 0x1000
 
 
 class RawInputDevice(ctypes.Structure):
@@ -102,6 +103,7 @@ class RawMotionFilter(QAbstractNativeEventFilter):
 
 class WindowsMouseInput(QObject):
     replay_requested = Signal(object, int, object)
+    horizontal_wheel_requested = Signal(int, int)
 
     def __init__(self, on_motion, on_replay_failed):
         super().__init__()
@@ -137,6 +139,7 @@ class WindowsMouseInput(QObject):
             raise ctypes.WinError(ctypes.get_last_error())
         self.app.installNativeEventFilter(self.filter)
         self.replay_requested.connect(self._replay, Qt.ConnectionType.QueuedConnection)
+        self.horizontal_wheel_requested.connect(self._send_horizontal_wheel, Qt.ConnectionType.QueuedConnection)
 
     def _register(self, flags, hwnd=None):
         device = RawInputDevice(1, 2, flags, hwnd)
@@ -173,6 +176,14 @@ class WindowsMouseInput(QObject):
 
     def replay(self, trigger, tag, *pressed):
         self.replay_requested.emit(trigger, tag, pressed)
+
+    def send_horizontal_wheel(self, delta, tag):
+        self.horizontal_wheel_requested.emit(delta, tag)
+
+    def _send_horizontal_wheel(self, delta, tag):
+        event = Input(0, InputData(mouse=MouseInput(0, 0, delta, MOUSEEVENTF_HWHEEL, 0, tag)))
+        if self.user32.SendInput(1, ctypes.byref(event), ctypes.sizeof(Input)) != 1:
+            logger.warning("Windows did not accept the remapped horizontal wheel event")
 
     def _replay(self, trigger, tag, pressed):
         if isinstance(trigger, int):

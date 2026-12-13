@@ -116,6 +116,7 @@ class TestGlobalConfig:
         assert c.activation_compat_mode is False
         assert c.activation_delay_ms == 0
         assert c.suppress_hold_input is False
+        assert c.hold_wheel_takeover is False
         assert c.hold_input_timeout_ms == 200
         assert c.ui_language == "auto"
 
@@ -129,6 +130,7 @@ class TestGlobalConfig:
         c.activation_compat_mode = True
         c.activation_delay_ms = 180
         c.suppress_hold_input = True
+        c.hold_wheel_takeover = True
         c.hold_input_timeout_ms = 350
         c.ui_language = "en-US"
 
@@ -142,8 +144,13 @@ class TestGlobalConfig:
         assert c2.activation_compat_mode is True
         assert c2.activation_delay_ms == 180
         assert c2.suppress_hold_input is True
+        assert c2.hold_wheel_takeover is True
         assert c2.hold_input_timeout_ms == 350
         assert c2.ui_language == "en-US"
+
+        del d["hold_wheel_takeover"]
+        c2.from_dict(d)
+        assert c2.hold_wheel_takeover is False
 
     def test_to_dict_excludes_webdav_settings(self):
         from FlowScroll.core.config import GlobalConfig

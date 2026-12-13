@@ -113,6 +113,7 @@
   "dialog.work.mode_hold_desc": "适合临时滚动或精细操作，结束后自动恢复到普通输入状态。",
   "dialog.work.compat_mode": "延迟启动（短按不触发，需按住达到设定时间后才启用）",
   "dialog.work.suppress_hold_input": "按住模式下屏蔽触发键的原始输入",
+  "dialog.work.hold_wheel_takeover": "滚轮接管（上滚向左，下滚向右）",
   "dialog.work.hold_input_timeout": "最长屏蔽延迟",
   "dialog.work.delay_title": "延迟时间",
   "dialog.work.compat_hint": "建议设置为 150~250ms，可减少“中键关闭标签页/关闭窗口”等操作导致的误启动。",
