@@ -1,9 +1,66 @@
+import math
+
 from PySide6.QtWidgets import QWidget, QApplication
-from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QPainter, QPen, QPainterPath, QRadialGradient
+from PySide6.QtCore import Qt, QPoint, QTimer, QPropertyAnimation, QEasingCurve, Slot
+from PySide6.QtGui import QColor, QCursor, QPainter, QPen, QPainterPath, QRadialGradient, QScreen
 
 from FlowScroll.platform import OS_NAME
-from FlowScroll.core.config import cfg
+from FlowScroll.core.config import STATE_LOCK, cfg, runtime
+
+
+OVERLAY_FLAGS = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput
+
+
+def _nearest_screen_point(x: float, y: float) -> tuple[QScreen, QPoint] | None:
+    """Clamp a Windows physical point to the desktop and convert it to Qt coordinates."""
+    nearest = None
+    nearest_distance = math.inf
+    for screen in QApplication.screens():
+        geometry = screen.geometry()
+        scale = screen.devicePixelRatio()
+        # On Windows, Qt keeps each screen's native origin and scales its size.
+        left, top = geometry.x(), geometry.y()
+        right = left + round(geometry.width() * scale) - 1
+        bottom = top + round(geometry.height() * scale) - 1
+        clamped_x = min(max(x, left), right)
+        clamped_y = min(max(y, top), bottom)
+        distance = (x - clamped_x) ** 2 + (y - clamped_y) ** 2
+        if distance < nearest_distance:
+            qt_x = min(left + round((clamped_x - left) / scale), geometry.right())
+            qt_y = min(top + round((clamped_y - top) / scale), geometry.bottom())
+            nearest = screen, QPoint(qt_x, qt_y)
+            nearest_distance = distance
+    return nearest
+
+
+def _center_on_screen(widget: QWidget, screen: QScreen | None, point: QPoint) -> None:
+    if screen is not None and widget.screen() != screen:
+        widget.setScreen(screen)
+    widget.move(point - QPoint(widget.width() // 2, widget.height() // 2))
+
+
+class DisplacementMarker(QWidget):
+    """Draw the end of the effective displacement anywhere on the desktop."""
+
+    def __init__(self, parent):
+        super().__init__(parent, OVERLAY_FLAGS | Qt.Tool | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setFixedSize(16, 16)
+        self._outside_dead_zone = False
+
+    def set_outside_dead_zone(self, outside: bool) -> None:
+        if self._outside_dead_zone != outside:
+            self._outside_dead_zone = outside
+            self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        opacity = 240 if self._outside_dead_zone else 100
+        painter.setPen(QPen(QColor(15, 23, 42, opacity), 1.5))
+        painter.setBrush(QColor(255, 255, 255, opacity))
+        painter.drawEllipse(self.rect().adjusted(3, 3, -3, -3))
 
 
 class ResizableOverlay(QWidget):
@@ -14,7 +71,7 @@ class ResizableOverlay(QWidget):
     def __init__(self):
         """初始化覆盖层窗口，设置为无边框、透明背景，启用淡入淡出动画。"""
         super().__init__()
-        flags = Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowTransparentForInput
+        flags = OVERLAY_FLAGS
         if OS_NAME == "Windows":
             flags |= Qt.Tool
         self.setWindowFlags(flags)
@@ -38,6 +95,12 @@ class ResizableOverlay(QWidget):
         self.preview_timer = QTimer()
         self.preview_timer.setSingleShot(True)
         self.preview_timer.timeout.connect(self._start_fade_out)
+
+        self._displacement_marker = DisplacementMarker(self) if OS_NAME == "Windows" else None
+        self._pointer_scale = 1.0
+        self._displacement_timer = QTimer(self)
+        self._displacement_timer.setInterval(16)
+        self._displacement_timer.timeout.connect(self._refresh_displacement)
 
         # 性能优化：预创建颜色、笔和路径对象
         self._init_drawing_resources()
@@ -146,10 +209,83 @@ class ResizableOverlay(QWidget):
             self.direction = direction
             self.update()
 
+    @Slot()
+    def show_navigation(self) -> None:
+        with STATE_LOCK:
+            active = runtime.active
+            hide = cfg.hide_overlay
+            track_displacement = cfg.activation_mode == 1 and runtime.virtual_mouse_offset is not None
+        if not active:
+            return
+        self.preview_timer.stop()
+        self.set_direction("neutral")
+        if self._displacement_marker is not None and track_displacement:
+            from FlowScroll.platform.windows import get_mouse_pointer_speed
+
+            self._pointer_scale = get_mouse_pointer_speed() / 10
+            self._displacement_timer.start()
+            self._refresh_displacement()
+            return
+        if hide:
+            self.hide_navigation()
+            return
+        _center_on_screen(self, None, QCursor.pos())
+        self.show()
+        self.raise_()
+
+    @Slot()
+    def hide_navigation(self) -> None:
+        self._displacement_timer.stop()
+        if self._displacement_marker is not None:
+            self._displacement_marker.hide()
+        self.hide()
+
+    def _refresh_displacement(self) -> None:
+        with STATE_LOCK:
+            active = runtime.active
+            offset = runtime.virtual_mouse_offset
+            origin_x, origin_y = runtime.origin_pos
+            hide = cfg.hide_overlay
+            horizontal = cfg.enable_horizontal
+            dead_zone = cfg.dead_zone
+        if not active or offset is None:
+            self.hide_navigation()
+            return
+
+        marker = self._displacement_marker
+        if hide:
+            marker.hide()
+            self.hide()
+            return
+
+        dx, dy = offset
+        if not horizontal:
+            dx = 0
+        destination = _nearest_screen_point(origin_x + dx * self._pointer_scale, origin_y + dy * self._pointer_scale)
+        anchor = _nearest_screen_point(origin_x, origin_y)
+        if destination is None or anchor is None:
+            marker.hide()
+            self.hide()
+            return
+
+        _center_on_screen(self, *anchor)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+        _center_on_screen(marker, *destination)
+        marker.set_outside_dead_zone(math.hypot(dx, dy) > dead_zone)
+        if not marker.isVisible():
+            marker.show()
+            marker.raise_()
+
     def show_preview(self) -> None:
         """在屏幕可用区域中心短暂显示预览，800ms 后自动隐藏。"""
+        if self._displacement_timer.isActive():
+            return
         screen = QApplication.primaryScreen()
-        available = screen.availableGeometry() if screen else screen.geometry()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
         self.set_direction("neutral")
         self.move(
             int(available.center().x() - self.width() / 2),

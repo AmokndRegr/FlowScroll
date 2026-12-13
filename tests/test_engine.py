@@ -396,6 +396,7 @@ class TestScrollEngineIntegration:
         engine._snapshot_config = lambda: (
             True,
             (0, 0),
+            None,
             False,
             0.0,
             1.0,
@@ -416,3 +417,25 @@ class TestScrollEngineIntegration:
             engine.run()
 
         assert sleep_calls == [ENGINE_IDLE_POLL_INTERVAL]
+
+    def test_virtual_offset_drives_direction_scroll_and_mouse_history(self, monkeypatch):
+        from FlowScroll.core.config import cfg, runtime
+        from FlowScroll.core.engine import ScrollEngine
+
+        bridge = MagicMock()
+        mouse_ctrl = MagicMock()
+        mouse_ctrl.position = (100, 200)
+        engine = ScrollEngine(bridge, mouse_ctrl)
+        monkeypatch.setattr(cfg, "dead_zone", 10.0)
+        monkeypatch.setattr(runtime, "active", True)
+        monkeypatch.setattr(runtime, "origin_pos", (100, 200))
+        monkeypatch.setattr(runtime, "virtual_mouse_offset", (0, 30))
+        monkeypatch.setattr(time, "sleep", lambda _interval: engine._stop_event.set())
+        engine.strategy = MagicMock()
+        engine.strategy.calculate_scroll_speed.return_value = (0, -2)
+
+        engine.run()
+
+        bridge.update_direction.emit.assert_called_once_with("down")
+        mouse_ctrl.scroll.assert_called_once_with(0, -2)
+        assert engine._mouse_pos_history[-1][1:] == (100, 230)

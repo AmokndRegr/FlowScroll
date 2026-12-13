@@ -57,6 +57,7 @@ class ScrollEngine(threading.Thread):
         self.mouse_controller = mouse_controller
         self.strategy = default_scroll_strategy
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
         # Windows 高精度定时器：请求 1ms 精度以保证 4ms tick 稳定性
         self._windows_timer_precision_active = _request_windows_timer_precision()
 
@@ -217,6 +218,11 @@ class ScrollEngine(threading.Thread):
     def request_stop(self) -> None:
         """请求引擎线程停止，线程将在下一个 tick 结束后退出，并释放 Windows 定时器精度。"""
         self._stop_event.set()
+        self.wake()
+
+    def wake(self) -> None:
+        """Wake the idle engine when a scroll gesture becomes active."""
+        self._wake_event.set()
         # 释放 Windows 定时器精度请求，避免长期占用
         if getattr(self, "_windows_timer_precision_active", False):
             _release_windows_timer_precision()
@@ -228,6 +234,7 @@ class ScrollEngine(threading.Thread):
             return (
                 runtime.active,
                 runtime.origin_pos,
+                runtime.virtual_mouse_offset,
                 cfg.enable_horizontal,
                 cfg.dead_zone,
                 cfg.sensitivity,
@@ -246,6 +253,7 @@ class ScrollEngine(threading.Thread):
             (
                 active,
                 origin_pos,
+                virtual_mouse_offset,
                 enable_horizontal,
                 dead_zone,
                 sensitivity,
@@ -262,11 +270,13 @@ class ScrollEngine(threading.Thread):
                     self.interrupt_inertia()
 
                 try:
-                    curr_x, curr_y = self.mouse_controller.position
-                    dx, dy = (
-                        curr_x - origin_pos[0],
-                        curr_y - origin_pos[1],
-                    )
+                    if virtual_mouse_offset is None:
+                        curr_x, curr_y = self.mouse_controller.position
+                        dx, dy = curr_x - origin_pos[0], curr_y - origin_pos[1]
+                    else:
+                        dx, dy = virtual_mouse_offset
+                        # Keep relative motion in the position history for inertia.
+                        curr_x, curr_y = origin_pos[0] + dx, origin_pos[1] + dy
 
                     if not enable_horizontal:
                         dx = 0
@@ -372,4 +382,5 @@ class ScrollEngine(threading.Thread):
                     was_active = False
 
                 last_dir = "neutral"
-                time.sleep(ENGINE_IDLE_POLL_INTERVAL)
+                self._wake_event.wait(ENGINE_IDLE_POLL_INTERVAL)
+                self._wake_event.clear()

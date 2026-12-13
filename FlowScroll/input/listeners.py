@@ -1,6 +1,9 @@
+import math
 import platform
 import threading
 import time
+from ctypes import c_short
+from dataclasses import dataclass
 from importlib import import_module
 from threading import Timer
 
@@ -17,17 +20,41 @@ except ImportError:
 from FlowScroll.core.config import STATE_LOCK, cfg, runtime
 from FlowScroll.core.hotkeys import normalize_hotkey_part, normalize_hotkey_string
 from FlowScroll.services.logging_service import logger
-from FlowScroll.constants import DOUBLE_CLICK_THRESHOLD
+from FlowScroll.constants import DOUBLE_CLICK_THRESHOLD, WINDOWS_INPUT_REPLAY_PREFIX
+
+
+WM_MOUSEWHEEL = 0x020A
+LLMHF_INJECTED = 0x01
+
+
+@dataclass
+class SuppressedHold:
+    trigger: int | tuple[int, int, bool]
+    deadline: float
+    start_tick: int
+    replay_tag: int
+    keys: frozenset[str] = frozenset()
+    offset: tuple[int, int] = (0, 0)
+    consumed: bool = False
+    wheel_active: bool = False
+    timed_out: bool = False
+    replayed_down: bool = False
+    timer: Timer | None = None
+
+    @property
+    def source(self) -> str:
+        return "keyboard" if self.keys else "mouse"
 
 
 class KeyboardManager:
     """键盘监听管理器：捕获按键按下/释放事件并分发回调。"""
 
-    def __init__(self, on_press_callback, on_release_callback):
+    def __init__(self, on_press_callback, on_release_callback, event_filter=None):
         """初始化键盘管理器，绑定按下和释放回调。"""
         if keyboard is None:
             raise ImportError("pynput.keyboard is unavailable")
-        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+        options = {"win32_event_filter": event_filter} if event_filter is not None else {}
+        self.listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release, **options)
         self.current_keys = set()
         self._keys_lock = threading.Lock()
         self.on_press_callback = on_press_callback
@@ -70,6 +97,15 @@ class KeyboardManager:
         elif "cmd" in key_name:
             key_name = "meta"
         return normalize_hotkey_part(key_name)
+
+    def win32_key_name(self, message, vk):
+        # Match the same layout-aware key names as the regular pynput callback.
+        try:
+            key = self.listener._event_to_key(message, vk)
+        except OSError:
+            return None
+        name = self._get_key_name(key)
+        return self._normalize_key_name(name) if name else None
 
     def on_press(self, key):
         """按键按下回调：归一化键名后添加到当前按键集合并分发。"""
@@ -139,8 +175,15 @@ class GlobalInputListener:
         self._middle_replay_active = False
         self._replayed_middle_callbacks_pending = 0
         # 复用单个鼠标控制器实例，避免每次读取位置时重新创建。
-        self._activation_state_lock = threading.Lock()
+        self._activation_state_lock = threading.RLock()
         self._mouse_controller = mouse.Controller()
+        self._windows_mouse = None
+        self._suppressed_hold: SuppressedHold | None = None
+        self._hold_sequence = 0
+        self._windows_pressed_keys: dict[int, str] = {}
+        self._keyboard_replays: dict[int, int] = {}
+        self._motion_start_tick = 0
+        self._stopping = False
 
     def _get_keyboard_hotkey_parts(self, hotkey):
         """解析键盘快捷键字符串为标准化按键集合，鼠标热键返回空集。"""
@@ -189,28 +232,43 @@ class GlobalInputListener:
         """判断是否使用默认的中键激活（即未自定义激活快捷键）。"""
         return not self._get_activation_hotkey()
 
-    def _set_active(self, active, x=None, y=None, source=None):
+    def _set_active(self, active, x=None, y=None, source=None, *, offset=(0, 0), motion_tick=None):
         """设置滚动激活/关闭状态，更新 origin_pos 并触发 overlay 显示/隐藏。"""
-        if active:
-            with STATE_LOCK:
-                if x is not None and y is not None:
-                    runtime.origin_pos = (x, y)
-                runtime.active = True
-            if source == "mouse":
-                with self._activation_state_lock:
-                    if self._delayed_middle_press_can_replay:
-                        self._delayed_middle_press_activated = True
-            self.activation_input_source = source
-            self.bridge.show_overlay.emit()
-            return
+        with self._activation_state_lock:
+            if active and self._stopping:
+                return
+            if active:
+                virtual_offset = None
+                if self._windows_mouse is not None and x is not None and y is not None:
+                    if self._windows_mouse.lock_cursor(x, y):
+                        virtual_offset = offset
+                        self._motion_start_tick = (
+                            self._windows_mouse.tick_count() if motion_tick is None else motion_tick
+                        )
+                    else:
+                        logger.warning("Failed to confine the Windows cursor")
+                with STATE_LOCK:
+                    if x is not None and y is not None:
+                        runtime.origin_pos = (x, y)
+                    runtime.virtual_mouse_offset = virtual_offset
+                    runtime.active = True
+                if source == "mouse" and self._delayed_middle_press_can_replay:
+                    self._delayed_middle_press_activated = True
+                self.activation_input_source = source
+                self.bridge.show_overlay.emit()
+                if self.scroll_engine is not None:
+                    self.scroll_engine.wake()
+                return
 
-        with STATE_LOCK:
-            currently_active = runtime.active
-            if currently_active:
+            with STATE_LOCK:
+                currently_active = runtime.active
                 runtime.active = False
-        if currently_active:
-            self.activation_input_source = None
-            self.bridge.hide_overlay.emit()
+                runtime.virtual_mouse_offset = None
+            if self._windows_mouse is not None:
+                self._windows_mouse.unlock_cursor()
+            if currently_active:
+                self.activation_input_source = None
+                self.bridge.hide_overlay.emit()
 
     def _toggle_active(self, x, y, source):
         """切换滚动激活状态：当前激活则关闭，否则激活。"""
@@ -263,15 +321,13 @@ class GlobalInputListener:
 
         def _fire():
             with self._activation_state_lock:
-                if self._pending_activation_source != source:
+                if self._pending_activation_timer is not timer:
                     return
                 self._pending_activation_timer = None
                 self._pending_activation_source = None
-                pressed = self._pressed_activation_sources.get(source, False)
-            if not pressed:
-                return
-            current_x, current_y = self._mouse_controller.position
-            self._activate_now(current_x, current_y, source)
+                if self._pressed_activation_sources.get(source, False):
+                    current_x, current_y = self._mouse_controller.position
+                    self._activate_now(current_x, current_y, source)
 
         timer = Timer(delay_s, _fire)
         timer.daemon = True
@@ -331,6 +387,10 @@ class GlobalInputListener:
             self.horizontal_hotkey_active = False
 
         activation_hotkey = self._get_activation_hotkey()
+        if self._windows_mouse is not None:
+            with STATE_LOCK:
+                if cfg.activation_mode == 1 and cfg.suppress_hold_input:
+                    return
         if self._is_keyboard_hotkey_active(activation_hotkey, current_keys):
             if self.activation_hotkey_active:
                 return
@@ -360,27 +420,284 @@ class GlobalInputListener:
 
     def start(self):
         """启动键盘和鼠标监听器，Windows 下额外注册 win32 事件过滤器。"""
+        kwargs = {}
+        if platform.system() == "Windows":
+            kwargs["win32_event_filter"] = self.win32_event_filter
+            try:
+                from FlowScroll.input.windows_mouse import WindowsMouseInput
+
+                self._windows_mouse = WindowsMouseInput(self._on_raw_mouse_motion, self._finish_keyboard_replay)
+            except Exception:
+                logger.warning("Windows raw mouse input is unavailable", exc_info=True)
+
         try:
-            self.key_manager = KeyboardManager(self._on_key_press, self._on_key_release)
+            event_filter = self.win32_keyboard_event_filter if self._windows_mouse is not None else None
+            self.key_manager = KeyboardManager(self._on_key_press, self._on_key_release, event_filter)
             self.key_manager.start()
         except Exception as e:
             self.keyboard_hook_available = False
             logger.error(f"键盘钩子失败: {e}")
 
-        kwargs = {"on_click": self.on_click}
-
-        if platform.system() == "Windows":
-            kwargs["win32_event_filter"] = self.win32_event_filter
-
         try:
-            self.mouse_listener = mouse.Listener(**kwargs)
+            self.mouse_listener = mouse.Listener(on_click=self.on_click, **kwargs)
             self.mouse_listener.start()
         except Exception as e:
             self.mouse_hook_available = False
             logger.error(f"鼠标钩子失败: {e}")
 
+    def stop(self):
+        with self._activation_state_lock:
+            self._stopping = True
+            self._cancel_pending_activation()
+            hold = self._suppressed_hold
+            if hold is not None and hold.timer is not None:
+                hold.timer.cancel()
+            self._suppressed_hold = None
+            self._keyboard_replays.clear()
+            self._set_active(False)
+        if self.mouse_listener is not None:
+            self.mouse_listener.stop()
+        if self.key_manager is not None:
+            self.key_manager.listener.stop()
+        if self._windows_mouse is not None:
+            self._windows_mouse.close()
+            self._windows_mouse = None
+
+    def _on_raw_mouse_motion(self, dx, dy, tick):
+        with self._activation_state_lock:
+            hold = self._suppressed_hold
+            if hold is not None and not hold.consumed and not hold.timed_out:
+                # Windows message ticks wrap every 49.7 days.
+                if (tick - hold.start_tick) & 0x80000000:
+                    return
+                if time.monotonic() >= hold.deadline:
+                    self._timeout_hold(hold)
+                    return
+                x_offset, y_offset = hold.offset
+                hold.offset = (x_offset + dx, y_offset + dy)
+                with STATE_LOCK:
+                    dead_zone = cfg.dead_zone
+                    horizontal = cfg.enable_horizontal
+                if math.hypot(hold.offset[0] if horizontal else 0, hold.offset[1]) > dead_zone:
+                    position = self._mouse_controller.position
+                    if position is None:
+                        self._timeout_hold(hold)
+                        return
+                    hold.consumed = True
+                    if hold.timer is not None:
+                        hold.timer.cancel()
+                    if self.scroll_engine and self.scroll_engine._is_inertia_active():
+                        self.scroll_engine.interrupt_inertia()
+                    x, y = position
+                    self._set_active(True, x, y, source=hold.source, offset=hold.offset, motion_tick=tick)
+                return
+
+            if (tick - self._motion_start_tick) & 0x80000000:
+                return
+            with STATE_LOCK:
+                offset = runtime.virtual_mouse_offset
+                if offset is not None:
+                    runtime.virtual_mouse_offset = (offset[0] + dx, offset[1] + dy)
+
+    def _new_replay_tag(self):
+        self._hold_sequence = (self._hold_sequence + 1) & 0x7FFF
+        return WINDOWS_INPUT_REPLAY_PREFIX | self._hold_sequence
+
+    def _queue_replay(self, trigger, tag, *pressed):
+        if isinstance(trigger, tuple):
+            self._keyboard_replays[tag] = self._keyboard_replays.get(tag, 0) + len(pressed)
+        self._windows_mouse.replay(trigger, tag, *pressed)
+
+    def _finish_keyboard_replay(self, tag, count=1):
+        with self._activation_state_lock:
+            remaining = self._keyboard_replays.get(tag, 0) - count
+            if remaining > 0:
+                self._keyboard_replays[tag] = remaining
+            else:
+                self._keyboard_replays.pop(tag, None)
+
+    def _start_suppressed_hold(self, trigger, tick, timeout, keys=frozenset()):
+        hold = SuppressedHold(trigger, time.monotonic() + timeout, tick, self._new_replay_tag(), keys)
+        hold.timer = Timer(timeout, self._timeout_hold, args=(hold,))
+        hold.timer.daemon = True
+        self._suppressed_hold = hold
+        hold.timer.start()
+
+    def _timeout_hold(self, hold):
+        with self._activation_state_lock:
+            if self._suppressed_hold is hold and not hold.consumed and not hold.timed_out:
+                hold.timed_out = True
+                self._queue_replay(hold.trigger, hold.replay_tag, True)
+
+    def _release_suppressed_hold(self, hold):
+        self._suppressed_hold = None
+        if hold.timer is not None:
+            hold.timer.cancel()
+        if hold.consumed:
+            if self.activation_input_source == hold.source:
+                self._set_active(False)
+        elif hold.timed_out:
+            if hold.replayed_down and (hold.source == "mouse" or not self._keyboard_replays):
+                return False
+            # The queued down has not reached the hook. Preserve native event order.
+            self._queue_replay(hold.trigger, hold.replay_tag, False)
+        else:
+            self._queue_replay(hold.trigger, hold.replay_tag, True, False)
+        return True
+
+    def _filter_keyboard_hold(self, message, data):
+        """Decide native delivery before pynput dispatches its regular key callback."""
+        pressed = message in (0x0100, 0x0104)
+        trigger = (data.vkCode, data.scanCode, bool(data.flags & 1))
+        with self._activation_state_lock:
+            hold = self._suppressed_hold
+            tag = data.dwExtraInfo or 0
+            if tag & 0xFFFF0000 == WINDOWS_INPUT_REPLAY_PREFIX:
+                self._finish_keyboard_replay(tag)
+                if hold is not None and hold.source == "keyboard" and tag == hold.replay_tag and pressed:
+                    hold.replayed_down = True
+                return None if tag & 0x8000 else False
+            if self._stopping:
+                return False
+
+            with STATE_LOCK:
+                enabled = cfg.activation_mode == 1 and cfg.suppress_hold_input
+                hotkey = cfg.activation_hotkey_hold
+                timeout = cfg.hold_input_timeout_ms / 1000
+                active = runtime.active
+            keys = self._get_keyboard_hotkey_parts(normalize_hotkey_string(hotkey)) if enabled else set()
+            keyboard_hold = hold is not None and hold.source == "keyboard"
+            if not keys and not keyboard_hold and not self._keyboard_replays:
+                self._windows_pressed_keys.clear()
+                return None
+
+            name = self.key_manager.win32_key_name(message, data.vkCode)
+            if pressed and name:
+                self._windows_pressed_keys[data.vkCode] = name
+            elif not pressed:
+                name = self._windows_pressed_keys.pop(data.vkCode, name)
+            current_keys = self._windows_pressed_keys.values()
+
+            if hold is not None and keyboard_hold:
+                if trigger == hold.trigger:
+                    if not pressed:
+                        return self._release_suppressed_hold(hold)
+                    return not hold.replayed_down
+                if hold.consumed:
+                    if not pressed and name in hold.keys and name not in current_keys:
+                        hold.wheel_active = False
+                        if self.activation_input_source == "keyboard":
+                            self._set_active(False)
+                    return None
+                if pressed or (name in hold.keys and name not in current_keys):
+                    # Preserve shortcuts such as Ctrl+A and the release order of a chord's modifiers.
+                    self._timeout_hold(hold)
+
+            if self._keyboard_replays:
+                self._queue_replay(trigger, self._new_replay_tag() | 0x8000, pressed)
+                return True
+            if not pressed or hold is not None or not name or data.flags & 0x10:
+                return None
+            if not active and name in keys and keys.issubset(current_keys) and self.is_app_allowed_callback():
+                self._start_suppressed_hold(trigger, data.time, timeout, frozenset(keys))
+                return True
+            return None
+
+    def win32_keyboard_event_filter(self, message, data):
+        if message not in (0x0100, 0x0101, 0x0104, 0x0105):
+            return True
+        swallow = self._filter_keyboard_hold(message, data)
+        if swallow is True:
+            self.key_manager.listener.suppress_event()
+        return swallow is None
+
+    def _filter_mouse_hold(self, native_button, pressed, data):
+        """Return None for legacy handling, True to swallow, or False to pass straight through."""
+        with self._activation_state_lock:
+            hold = self._suppressed_hold
+            tag = getattr(data, "dwExtraInfo", None) or 0
+            if tag & 0xFFFF0000 == WINDOWS_INPUT_REPLAY_PREFIX:
+                if hold is not None and tag == hold.replay_tag and pressed and hold.timed_out:
+                    hold.replayed_down = True
+                return False
+            if self._stopping:
+                return False
+            if hold is not None and hold.trigger == native_button:
+                if pressed:
+                    return True
+                return self._release_suppressed_hold(hold)
+
+            if not pressed or hold is not None or getattr(data, "flags", 0) & 1:
+                return None
+            with STATE_LOCK:
+                enabled = cfg.activation_mode == 1 and cfg.suppress_hold_input and not runtime.active
+                timeout = cfg.hold_input_timeout_ms / 1000
+            button = (
+                mouse.Button.middle,
+                self.mouse_hotkey_map.get("mouse_x1"),
+                self.mouse_hotkey_map.get("mouse_x2"),
+            )[native_button]
+            if not enabled or button is None or button != self._get_activation_mouse_button():
+                return None
+            if not self.is_app_allowed_callback():
+                return False
+            self._start_suppressed_hold(native_button, data.time, timeout)
+            return True
+
+    def _filter_wheel_hold(self, data):
+        if data.flags & LLMHF_INJECTED:
+            return False
+        delta = c_short(data.mouseData >> 16).value
+        if not delta:
+            return False
+
+        with self._activation_state_lock:
+            hold = self._suppressed_hold
+            if self._stopping or hold is None or hold.timed_out:
+                return False
+            if (data.time - hold.start_tick) & 0x80000000:
+                return False
+
+            with STATE_LOCK:
+                enabled = cfg.activation_mode == 1 and cfg.suppress_hold_input and cfg.hold_wheel_takeover
+            if not enabled:
+                return False
+
+            if hold.consumed:
+                if not hold.wheel_active:
+                    return False
+            else:
+                if time.monotonic() >= hold.deadline:
+                    self._timeout_hold(hold)
+                    return False
+                hold.consumed = True
+                hold.wheel_active = True
+                if hold.timer is not None:
+                    hold.timer.cancel()
+                if self.scroll_engine and self.scroll_engine._is_inertia_active():
+                    self.scroll_engine.interrupt_inertia()
+
+            self._windows_mouse.send_horizontal_wheel(-delta, hold.replay_tag)
+            return True
+
     def win32_event_filter(self, msg, _data):
         """Windows 低级鼠标钩子过滤器：拦截中键事件以实现自定义激活行为。"""
+        if self._windows_mouse is not None:
+            if msg == WM_MOUSEWHEEL and self._filter_wheel_hold(_data):
+                self.mouse_listener.suppress_event()
+                return False
+            native_button = None
+            if msg in (0x0207, 0x0208):
+                native_button = 0
+            elif msg in (0x020B, 0x020C):
+                native_button = _data.mouseData >> 16
+            if native_button in (0, 1, 2):
+                swallow = self._filter_mouse_hold(native_button, msg in (0x0207, 0x020B), _data)
+                if swallow is True:
+                    self.mouse_listener.suppress_event()
+                if swallow is not None:
+                    # Returning False skips the pynput callback without suppressing native delivery.
+                    return False
         # WM_MBUTTONDOWN = 0x0207，WM_MBUTTONUP = 0x0208，WM_MBUTTONDBLCLK = 0x0209
         if msg in (0x0207, 0x0208, 0x0209):
             with self._activation_state_lock:

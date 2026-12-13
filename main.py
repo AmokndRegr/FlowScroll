@@ -121,6 +121,7 @@ def main() -> None:
             sys.exit(0)
 
         window = MainWindow()
+        app.aboutToQuit.connect(window.ctrl.stop_threads)
         single_instance.activation_requested.connect(window.show_normal_window)
         if single_instance.pending_activation_request:
             window.show_normal_window()

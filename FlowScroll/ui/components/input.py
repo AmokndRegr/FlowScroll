@@ -55,6 +55,9 @@ class HotkeyEdit(QKeySequenceEdit):
         super().__init__(parent)
         self._mouse_hotkey = ""
         self._placeholder_set = False
+        self._editor = self.findChild(QLineEdit)
+        if self._editor is not None:
+            self._editor.installEventFilter(self)
 
     def showEvent(self, event) -> None:
         """首次显示时将多语言占位提示写入内部 ``QLineEdit``。
@@ -63,11 +66,9 @@ class HotkeyEdit(QKeySequenceEdit):
             event (QShowEvent): 显示事件。
         """
         super().showEvent(event)
-        if not self._placeholder_set:
-            editor = self.findChild(QLineEdit)
-            if editor is not None:
-                editor.setPlaceholderText(tr("main.hotkey.input_placeholder"))
-                self._placeholder_set = True
+        if not self._placeholder_set and self._editor is not None:
+            self._editor.setPlaceholderText(tr("main.hotkey.input_placeholder"))
+            self._placeholder_set = True
 
     def set_hotkey(self, hotkey) -> None:
         """程序化设置当前绑定的快捷键并刷新显示。
@@ -108,25 +109,32 @@ class HotkeyEdit(QKeySequenceEdit):
                 return
             super().keyPressEvent(event)
 
-    def mousePressEvent(self, event) -> None:
-        """处理鼠标按键事件：识别 X1/X2 侧键并绑定为快捷键。
+    def eventFilter(self, watched, event) -> bool:
+        # 点击输入区域时，内部 QLineEdit 先收到鼠标事件。
+        if (
+            event.type() == QEvent.Type.MouseButtonPress
+            and isinstance(watched, QLineEdit)
+            and self._capture_mouse_hotkey(event)
+        ):
+            return True
+        return super().eventFilter(watched, event)
 
-        参数:
-            event (QMouseEvent): 鼠标按下事件。
-        """
+    def mousePressEvent(self, event) -> None:
+        if not self._capture_mouse_hotkey(event):
+            super().mousePressEvent(event)
+
+    def _capture_mouse_hotkey(self, event) -> bool:
         mouse_hotkey = self.MOUSE_HOTKEYS.get(event.button())
-        if mouse_hotkey:
-            self._mouse_hotkey = mouse_hotkey
-            self._set_display_text(hotkey_to_display(mouse_hotkey))
-            event.accept()
-            return
-        super().mousePressEvent(event)
+        if mouse_hotkey is None:
+            return False
+        self.set_hotkey(mouse_hotkey)
+        event.accept()
+        return True
 
     def _set_display_text(self, text):
         """将用户可读的快捷键文本写入内部输入框。"""
-        editor = self.findChild(QLineEdit)
-        if editor is not None:
-            editor.setText(text)
+        if self._editor is not None:
+            self._editor.setText(text)
 
 
 class UpwardComboBox(QComboBox):
