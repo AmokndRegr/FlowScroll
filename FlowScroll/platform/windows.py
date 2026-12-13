@@ -8,6 +8,16 @@ from FlowScroll.platform.base import PlatformInterface
 from FlowScroll.services.logging_service import logger
 
 
+def get_mouse_pointer_speed() -> int:
+    """Read the Windows pointer speed, falling back to the default setting."""
+    spi_get_mouse_speed = 0x0070
+    speed = ctypes.c_int()
+    if ctypes.windll.user32.SystemParametersInfoW(spi_get_mouse_speed, 0, ctypes.byref(speed), 0):
+        if 1 <= speed.value <= 20:
+            return speed.value
+    return 10
+
+
 class WindowsPlatform(PlatformInterface):
     def __init__(self):
         self.screen_width = 0

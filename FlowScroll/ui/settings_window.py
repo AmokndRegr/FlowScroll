@@ -14,10 +14,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
 )
 from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import (
-    QIcon,
-    QCursor,
-)
+from PySide6.QtGui import QIcon
 
 from FlowScroll.platform import system_platform
 from FlowScroll.core.config import (
@@ -88,8 +85,8 @@ class MainWindow(DialogMixin, PresetMixin, LanguageMixin, QMainWindow):
             lambda v: self.tray_manager.update_horizontal_state(v),
         )
 
-        self.ctrl.bridge.show_overlay.connect(self.on_show_overlay)
-        self.ctrl.bridge.hide_overlay.connect(self.on_hide_overlay)
+        self.ctrl.bridge.show_overlay.connect(self.overlay.show_navigation, Qt.QueuedConnection)
+        self.ctrl.bridge.hide_overlay.connect(self.overlay.hide_navigation, Qt.QueuedConnection)
         self.ctrl.bridge.update_direction.connect(self.overlay.set_direction)
         self.ctrl.bridge.update_size.connect(self.overlay.update_geometry)
         self.ctrl.bridge.preview_size.connect(self.overlay.show_preview)
@@ -357,27 +354,6 @@ class MainWindow(DialogMixin, PresetMixin, LanguageMixin, QMainWindow):
             self.lbl_hotkey.setText(hotkey_to_display(horizontal_hotkey))
         else:
             self.lbl_hotkey.setText(tr("main.hotkey.not_set"))
-
-    # ---- Overlay 事件 ----
-
-    def on_show_overlay(self) -> None:
-        """显示准星覆盖层（在鼠标当前位置居中）。"""
-        with STATE_LOCK:
-            hide = cfg.hide_overlay
-            size = cfg.overlay_size
-        if hide:
-            return
-        self.overlay.set_direction("neutral")
-        self.overlay.move(
-            int(QCursor.pos().x() - size / 2),
-            int(QCursor.pos().y() - size / 2),
-        )
-        self.overlay.show()
-        self.overlay.raise_()
-
-    def on_hide_overlay(self) -> None:
-        """隐藏准星覆盖层。"""
-        self.overlay.hide()
 
     # ---- 对话框 (由 DialogMixin 提供) ----
 
