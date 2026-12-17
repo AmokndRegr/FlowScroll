@@ -8,6 +8,23 @@ from FlowScroll.platform.base import PlatformInterface
 from FlowScroll.services.logging_service import logger
 
 
+def disable_window_rounding(hwnd: int) -> None:
+    """关闭浮层的 DWM 圆角和附带阴影。不支持该属性的系统保留默认样式。"""
+    DWMWA_WINDOW_CORNER_PREFERENCE = 33
+    DWMWCP_DONOTROUND = 1
+    preference = ctypes.c_int(DWMWCP_DONOTROUND)
+    try:
+        # Older Windows versions can reject this optional attribute via HRESULT.
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            ctypes.byref(preference),
+            ctypes.sizeof(preference),
+        )
+    except (AttributeError, OSError):
+        pass
+
+
 def get_mouse_pointer_speed() -> int:
     """Read the Windows pointer speed, falling back to the default setting."""
     spi_get_mouse_speed = 0x0070

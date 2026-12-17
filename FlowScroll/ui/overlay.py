@@ -39,7 +39,18 @@ def _center_on_screen(widget: QWidget, screen: QScreen | None, point: QPoint) ->
     widget.move(point - QPoint(widget.width() // 2, widget.height() // 2))
 
 
-class DisplacementMarker(QWidget):
+class OverlayWindow(QWidget):
+    """统一设置浮层的原生窗口样式。"""
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if OS_NAME == "Windows":
+            from FlowScroll.platform.windows import disable_window_rounding
+
+            disable_window_rounding(int(self.winId()))
+
+
+class DisplacementMarker(OverlayWindow):
     """Draw the end of the effective displacement anywhere on the desktop."""
 
     def __init__(self, parent):
@@ -63,7 +74,7 @@ class DisplacementMarker(QWidget):
         painter.drawEllipse(self.rect().adjusted(3, 3, -3, -3))
 
 
-class ResizableOverlay(QWidget):
+class ResizableOverlay(OverlayWindow):
     """可缩放的准星覆盖层，显示当前滚动方向指示箭头。"""
 
     MIN_RENDER_SIZE = 20  # 最小渲染尺寸，避免渲染异常

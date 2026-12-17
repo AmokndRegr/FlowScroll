@@ -1,6 +1,6 @@
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtWidgets import QApplication
@@ -25,7 +25,9 @@ def test_hold_marker_tracks_effective_displacement_and_visibility(monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(overlay, "OS_NAME", "Windows")
     get_speed = Mock(return_value=15)
-    monkeypatch.setitem(sys.modules, "FlowScroll.platform.windows", SimpleNamespace(get_mouse_pointer_speed=get_speed))
+    disable_rounding = Mock()
+    windows = SimpleNamespace(get_mouse_pointer_speed=get_speed, disable_window_rounding=disable_rounding)
+    monkeypatch.setitem(sys.modules, "FlowScroll.platform.windows", windows)
     monkeypatch.setattr(overlay.cfg, "activation_mode", 1)
     monkeypatch.setattr(overlay.cfg, "hide_overlay", False)
     monkeypatch.setattr(overlay.cfg, "enable_horizontal", False)
@@ -43,6 +45,8 @@ def test_hold_marker_tracks_effective_displacement_and_visibility(monkeypatch):
     try:
         navigation.show_navigation()
         assert navigation.isVisible() and marker.isVisible()
+        disable_rounding.assert_has_calls([call(int(navigation.winId())), call(int(marker.winId()))], any_order=True)
+        disable_rounding.reset_mock()
         assert marker.windowFlags() & Qt.WindowTransparentForInput
         anchor_pos = navigation.pos()
         assert marker.pos() + QPoint(8, 8) == top_left + QPoint(round(60 / scale), round(72 / scale))
@@ -54,6 +58,7 @@ def test_hold_marker_tracks_effective_displacement_and_visibility(monkeypatch):
         assert marker.pos() + QPoint(8, 8) == top_left + QPoint(round(60 / scale), round(78 / scale))
         assert marker._outside_dead_zone
         get_speed.assert_called_once()
+        disable_rounding.assert_not_called()
 
         overlay.cfg.hide_overlay = True
         navigation._refresh_displacement()
@@ -71,6 +76,7 @@ def test_hold_marker_tracks_effective_displacement_and_visibility(monkeypatch):
         overlay.cfg.activation_mode = 0
         navigation.show_navigation()
         assert navigation.isVisible() and not marker.isVisible()
+        disable_rounding.assert_called_with(int(navigation.winId()))
     finally:
         navigation.hide_navigation()
         navigation.close()
